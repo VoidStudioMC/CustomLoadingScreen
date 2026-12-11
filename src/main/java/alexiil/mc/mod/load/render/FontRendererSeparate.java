@@ -1,10 +1,13 @@
 package alexiil.mc.mod.load.render;
 
 import java.awt.image.BufferedImage;
+import java.io.DataInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
 import org.lwjgl.opengl.GL11;
@@ -17,6 +20,7 @@ import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.client.renderer.texture.TextureUtil;
 import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.client.resources.IResource;
+import net.minecraft.client.resources.IResourceManager;
 import net.minecraft.client.resources.SimpleResource;
 import net.minecraft.client.settings.GameSettings;
 import net.minecraft.util.ResourceLocation;
@@ -24,9 +28,17 @@ import net.minecraft.util.ResourceLocation;
 import alexiil.mc.mod.load.CLSLog;
 import alexiil.mc.mod.load.json.ConfigManager;
 
+import javax.annotation.Nonnull;
+
 public class FontRendererSeparate extends FontRenderer {
 
-    private static final BufferedImage EMPTY_IMAGE = new BufferedImage(1, 1, BufferedImage.TYPE_3BYTE_BGR);
+    static final ResourceLocation DEFAULT_FONT = new ResourceLocation("textures/font/ascii.png");
+
+    private enum PageSource { MINECRAFT, CUSTOM }
+
+    private final String directory;
+    private final PageSource[] pageSources = new PageSource[256];
+    private byte[] customWidths;
 
     private final Map<ResourceLocation, BufferedImage> textureData = new HashMap<>();
     private final Map<ResourceLocation, Integer> textureLocations = new HashMap<>();
@@ -39,30 +51,94 @@ public class FontRendererSeparate extends FontRenderer {
     ) {
         super(settings, location, textureManagerIn, unicode);
 
-        loadTex(location);
-        for (int i = 0; i < 256; i++) {
-            if (i == 8) continue;
-            if (0xd8 <= i && i <= 0xf8) continue;
-            loadTex(new ResourceLocation(String.format("textures/font/unicode_page_%02x.png", i)));
+        String path = location.getResourcePath();
+        directory = path.substring(0, path.lastIndexOf('/') + 1);
+    }
+
+    private ResourceLocation fontFile(String name) {
+        return new ResourceLocation(locationFontTexture.getResourceDomain(), directory + name);
+    }
+
+    @Override
+    public void onResourceManagerReload(@Nonnull IResourceManager manager) {
+        destroy();
+        super.onResourceManagerReload(manager);
+        try {
+            textureData.put(locationFontTexture, readSheet(locationFontTexture));
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Invalid font texture " + locationFontTexture, e);
+        }
+        if (DEFAULT_FONT.equals(locationFontTexture)) return;
+
+        ResourceLocation sizes = fontFile("glyph_sizes.bin");
+        try (IResource resource = getResource(sizes)) {
+            DataInputStream input = new DataInputStream(resource.getInputStream());
+            byte[] widths = new byte[glyphWidth.length];
+            input.readFully(widths);
+            if (input.read() != -1) throw new IOException("Expected " + widths.length + " bytes");
+            customWidths = widths;
+        } catch (IOException e) {
+            CLSLog.warn("Cannot read " + sizes + ", using Minecraft Unicode pages: " + e);
         }
     }
 
-    private BufferedImage loadTex(ResourceLocation location) {
-        try (InputStream stream = ConfigManager.getInputStream(location)) {
-            BufferedImage img = TextureUtil.readBufferedImage(stream);
-            if (img == null) {
-                CLSLog.warn("Failed to read a texture from " + location + " - " + stream);
-                return EMPTY_IMAGE;
+    private BufferedImage readSheet(ResourceLocation location) throws IOException {
+        try (IResource resource = getResource(location)) {
+            BufferedImage image = TextureUtil.readBufferedImage(resource.getInputStream());
+            if (image == null || image.getWidth() != image.getHeight() || image.getWidth() % 16 != 0) {
+                throw new IOException("Expected a square 16 x 16 glyph grid at " + location);
             }
-            textureData.put(location, img);
-            return img;
-        } catch (FileNotFoundException e) {
-            CLSLog.warn("loadTex(" + location + ") : " + e);
-            return EMPTY_IMAGE;
-        } catch (IOException e) {
-            CLSLog.warn("loadTex(" + location + ") : " + e);
-            return EMPTY_IMAGE;
+            return image;
         }
+    }
+
+    private void prepareGlyph(char character) {
+        if (customWidths == null) {
+            return;
+        }
+
+        int page = character >>> 8;
+        if (pageSources[page] == null) {
+            pageSources[page] = loadPage(page);
+        }
+        if (pageSources[page] == PageSource.CUSTOM) {
+            // Other mods can reload Forge's glyphWidth without reloading our cached textures.
+            glyphWidth[character] = customWidths[character];
+        }
+    }
+
+    private PageSource loadPage(int page) {
+        String name = String.format(Locale.ROOT, "unicode_page_%02x.png", page);
+        ResourceLocation location = fontFile(name);
+
+        try {
+            BufferedImage image = readSheet(location);
+            // Forge binds its own page name. Only this renderer maps that name to the custom sheet.
+            textureData.put(new ResourceLocation("textures/font/" + name), image);
+            return PageSource.CUSTOM;
+        } catch (FileNotFoundException ignored) {
+            // A partial font inherits the original page and its original widths together.
+        } catch (IOException | RuntimeException e) {
+            CLSLog.warn("Invalid font page " + location + ", using Minecraft's page: " + e);
+        }
+        return PageSource.MINECRAFT;
+    }
+
+    @Override
+    public int getCharWidth(char character) {
+        if (character >= 128 || getUnicodeFlag()) {
+            prepareGlyph(character);
+        }
+        return super.getCharWidth(character);
+    }
+
+    @Override
+    protected float renderUnicodeChar(char ch, boolean italic) {
+        // Drawing can bypass getStringWidth, and Forge checks glyphWidth before binding the page.
+        prepareGlyph(ch);
+        float advance = super.renderUnicodeChar(ch, italic);
+        // Forge returns half-pixel advances, but getStringWidth truncates each glyph separately.
+        return customWidths == null ? advance : (int) advance;
     }
 
     @Override
@@ -73,10 +149,14 @@ public class FontRendererSeparate extends FontRenderer {
         }
         Integer value = textureLocations.get(location);
         if (value == null) {
-            BufferedImage img = textureData.computeIfAbsent(location, this::loadTex);
-            if (img == null || img == EMPTY_IMAGE) {
-                CLSLog.warn("Non-cached texture: '" + location + "'");
-                return;
+            BufferedImage img = textureData.remove(location);
+            if (img == null) {
+                try {
+                    img = readSheet(location);
+                } catch (IOException | RuntimeException e) {
+                    CLSLog.warn("Cannot read font texture " + location + ": " + e);
+                    img = new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB);
+                }
             }
             int next = GL11.glGenTextures();
             TextureUtil.uploadTextureImage(next, img);
@@ -116,6 +196,9 @@ public class FontRendererSeparate extends FontRenderer {
             GL11.glDeleteTextures(value.intValue());
         }
         textureLocations.clear();
+        textureData.clear();
+        Arrays.fill(pageSources, null);
+        customWidths = null;
     }
 
     @Override

@@ -1,5 +1,6 @@
 package alexiil.mc.mod.load.render;
 
+import java.util.HashSet;
 import java.util.Map;
 
 import com.google.common.collect.Maps;
@@ -14,6 +15,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.util.ResourceLocation;
 
+import alexiil.mc.mod.load.CLSLog;
 import alexiil.mc.mod.load.ClsManager;
 import alexiil.mc.mod.load.ClsManager.Resolution;
 import alexiil.mc.mod.load.baked.BakedAction;
@@ -23,7 +25,6 @@ import alexiil.mc.mod.load.baked.BakedRenderingPart;
 import alexiil.mc.mod.load.baked.BakedVariable;
 
 public class MinecraftDisplayerRenderer {
-    private static final ResourceLocation FONT_LOCATION = new ResourceLocation("textures/font/ascii.png");
 
     public final TextureAnimator animator;
     private final BakedVariable[] variables;
@@ -32,8 +33,8 @@ public class MinecraftDisplayerRenderer {
     private final BakedFactory[] factories;
     private long lastTime;
     private Minecraft mc;
-    private final Map<String, FontRenderer> fontRenderers = Maps.newHashMap();
-    private final FontRendererSeparate _font_render_instance;
+    private final Map<ResourceLocation, FontRendererSeparate> fontRenderers = Maps.newHashMap();
+    private final FontRendererSeparate defaultFont;
     public TextureManagerCLS textureManager;
     private boolean first = true;
     private SharedDrawable drawable;
@@ -43,10 +44,11 @@ public class MinecraftDisplayerRenderer {
         mc = Minecraft.getMinecraft();
 
         textureManager = new TextureManagerCLS(mc.getResourceManager());
-        _font_render_instance = new FontRendererSeparate(mc.gameSettings, FONT_LOCATION, textureManager, false);
+        defaultFont = new FontRendererSeparate(mc.gameSettings, FontRendererSeparate.DEFAULT_FONT, textureManager, false);
         mc.refreshResources();
         textureManager.onResourceManagerReload(mc.getResourceManager());
-        _font_render_instance.onResourceManagerReload(mc.getResourceManager());
+        defaultFont.onResourceManagerReload(mc.getResourceManager());
+        fontRenderers.put(FontRendererSeparate.DEFAULT_FONT, defaultFont);
 
         variables = config.variables;
         renderingParts = config.renderingParts;
@@ -131,30 +133,42 @@ public class MinecraftDisplayerRenderer {
         }
     }
 
+    static ResourceLocation fontLocation(String fontTexture) {
+        ResourceLocation location = new ResourceLocation(fontTexture);
+        String path = location.getResourcePath();
+
+        if (path.endsWith(".png")) {
+            return location;
+        }
+
+        String directory = path.endsWith("/") ? path : path + "/";
+        return new ResourceLocation(location.getResourceDomain(), directory + "ascii.png");
+    }
+
     public FontRenderer fontRenderer(String fontTexture) {
         if ("missingno".equals(fontTexture)) {
-            return _font_render_instance;
+            return defaultFont;
         }
-        if (fontRenderers.containsKey(fontTexture)) {
-            return fontRenderers.get(fontTexture);
+
+        return fontRenderers.computeIfAbsent(fontLocation(fontTexture), this::loadFont);
+    }
+
+    private FontRendererSeparate loadFont(ResourceLocation location) {
+        try {
+            FontRendererSeparate font = new FontRendererSeparate(mc.gameSettings, location, textureManager, false);
+            font.onResourceManagerReload(mc.getResourceManager());
+            return font;
+        } catch (RuntimeException e) {
+            CLSLog.warn("Cannot load font " + location + ", using the default font", e);
+            return defaultFont;
         }
-        FontRenderer font
-            = new FontRendererSeparate(mc.gameSettings, new ResourceLocation(fontTexture), textureManager, false);
-        // font.onResourceManagerReload(mc.getResourceManager());
-        // mc.refreshResources();
-        font.onResourceManagerReload(mc.getResourceManager());
-        fontRenderers.put(fontTexture, font);
-        return font;
     }
 
     public void close() {
-        // GL11.glEnable(GL11.GL_BLEND);
-        // GL14.glBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA, 0, 1);
-        // GL11.glEnable(GL11.GL_ALPHA_TEST);
-        // GL11.glAlphaFunc(GL11.GL_GREATER, 0.1F);
-        // GL11.glClearColor(1, 1, 1, 1);
-        // GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
-        _font_render_instance.destroy();
+        for (FontRendererSeparate font : new HashSet<>(fontRenderers.values())) {
+            font.destroy();
+        }
+        fontRenderers.clear();
         animator.close();
         textureManager.deleteAll();
     }
