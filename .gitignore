@@ -17,3 +17,5 @@ VersionInfo/
 custom/
 
 *.launch
+.idea
+logs
