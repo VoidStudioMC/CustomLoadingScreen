@@ -4,10 +4,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Iterator;
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.locks.Lock;
 
-import org.lwjgl.LWJGLException;
+import org.lwjgl.LWJGLUtil;
 import org.lwjgl.opengl.Display;
 import org.lwjgl.opengl.GL11;
 
@@ -35,8 +33,6 @@ public class MainSplashRenderer {
     public static DummyTexture mojangLogoTex;
 
     private static FontRenderer fontRenderer;
-    private static final Lock lock;
-    private static final Semaphore mutex;
 
     private static long start;
     private static long diff;
@@ -50,20 +46,7 @@ public class MainSplashRenderer {
     private static final Method __SPLASH_ANIMATION_COMPAT__RUN;
     private static final Method __SPLASH_ANIMATION_COMPAT__FINISH;
 
-    // Monitoring
-    private static Thread mainThread = null;
-    private static Thread monitorThread = null;
-
-    /** A hint of how much time the main thread spends in the "blocked" state. Used to lower the time we spend in
-     * Display.update() to ensure that the main thread isn't waiting for us for too long. */
-    // *just* volatile is enough, as only 1 thread writes to this.
-    private static volatile int blockedState = 0;
-    private static volatile boolean inDisplayUpdate = false;
-
     static {
-        lock = get(SplashProgress.class, "lock", Lock.class);
-        mutex = get(SplashProgress.class, "mutex", Semaphore.class);
-
         Field stage = null;
         Method run = null;
         Method finish = null;
@@ -142,28 +125,7 @@ public class MainSplashRenderer {
     }
 
     public static void onReachConstruct() {
-        if (!reachedConstruct) {
-            mainThread = Thread.currentThread();
-            monitorThread = new Thread("CLS Monitor") {
-                @Override
-                public void run() {
-                    Thread t;
-                    while ((t = mainThread) != null) {
-                        Thread.State state = t.getState();
-                        if (state == State.BLOCKED && inDisplayUpdate) {
-                            blockedState = (blockedState * 7000 + 3000 * 10_000) / 10_000;
-                        } else {
-                            blockedState = blockedState * 9900 / 10_000;
-                        }
-
-                        try {
-                            Thread.sleep(5);
-                        } catch (InterruptedException ignored) {}
-                    }
-                }
-            };
-            monitorThread.setDaemon(true);
-            monitorThread.start();
+        if (ClientThreadSplash.isOwner() && !reachedConstruct) {
             try {
                 enableCustom = ClsManager.load();
             } catch (Exception e) {
@@ -173,107 +135,95 @@ public class MainSplashRenderer {
         }
     }
 
-    // This is called by SplashProgress.finish
+    // This is called by SplashProgress.finish before it joins the unstarted thread.
     public static void finish() {
         CustomLoadingScreen.finish();
+        if (!ClientThreadSplash.isOwner()) return;
+        ClientThreadSplash.stop();
         finishedLoading = true;
-        lock.lock();
-        mainThread = null;
-        monitorThread = null;
+        renderClientFrame();
+        invokeSplashAnimationFinish();
     }
 
-    // This is called instead of SplashProgress$3.run
+    // Forge's splash Runnable already made the window current and acquired the lock.
     public static void run() {
-        fontRenderer = get(SplashProgress.class, "fontRenderer", FontRenderer.class);
-
-        boolean transitionOutDone = false;
-        start = System.currentTimeMillis();
-
-        OpenGlErrorUtil.setupIfFlag();
-
-        while (!transitionOutDone) {
-            if (CustomLoadingScreen.darkMode) {
-                GL11.glClearColor(0, 0, 0, 1);
-            } else {
-                GL11.glClearColor(1, 1, 1, 1);
-            }
-            GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
-
-            // matrix setup -- similar as SplashProgress
-            int w = Display.getWidth();
-            int h = Display.getHeight();
-            GL11.glViewport(0, 0, w, h);
-            GL11.glMatrixMode(GL11.GL_PROJECTION);
-            GL11.glLoadIdentity();
-            GL11.glOrtho(-w / 2, w / 2, h / 2, -h / 2, -1, 1);
-            GL11.glMatrixMode(GL11.GL_MODELVIEW);
-            GL11.glLoadIdentity();
-
-            diff = System.currentTimeMillis() - start;
-            if (diff < 2500 || !reachedConstruct) {
-                renderMojangFrame();
-            } else if (!finishedLoading) {
-                int splashAnimationStage = getSplashAnimationStage();
-                if (splashAnimationStage >= 3) {
-                    renderFrame();
-                } else {
-                    invokeSplashAnimationRun();
-                }
-            } else {
-                transitionOutDone = renderTransitionFrame();
-            }
-
-            // GL11.glPushMatrix();
-            // GL11.glScalef(4, 4, 1);
-            // GL11.glColor4f(1, 0, 1, 1);
-            // GL11.glEnable(GL11.GL_TEXTURE_2D);
-
-            // For the debug build always try for 100 fps
-            int fpsLimit = CustomLoadingScreen.fpsLimit;
-            // Reduce the fps to help prevent us from blocking the main thread.
-            if (blockedState > 8_000) {
-                fpsLimit = 6;
-            } else if (blockedState > 4_000) {
-                fpsLimit = 12;
-            } else if (blockedState > 1_000) {
-                fpsLimit = 24;
-            }
-
-            // String text = "" + blockedState / 1000 + " - max " + fpsLimit + "fps";
-            // while (text.length() < 5) {
-            // text = "0" + text;
-            // }
-            // fontRenderer.drawString(text, 0, 30, 0xFF_FF_FF_00);
-            // glDisable(GL_TEXTURE_2D);
-            // glPopMatrix();
-
-            mutex.acquireUninterruptibly();
-            inDisplayUpdate = true;
-            Display.update();
-            mutex.release();
-            GL11.glFlush();
-            inDisplayUpdate = false;
-
-            if (finishedLoading && !reachedConstruct) {
-                // We crashed
-                break;
-            }
-
-            boolean grabUngrab = pause;// & !finishedLoading;
-            if (grabUngrab) {
-                clearGL();
-            }
-            Display.sync(fpsLimit);
-            if (grabUngrab) {
-                setGL();
-            }
+        try {
+            fontRenderer = get(SplashProgress.class, "fontRenderer", FontRenderer.class);
+            start = System.currentTimeMillis();
+            OpenGlErrorUtil.setupIfFlag();
+            presentClientFrame();
+        } finally {
+            SplashProgress.resume();
         }
+        ClientThreadSplash.schedule(MainSplashRenderer::renderClientFrame, CustomLoadingScreen.fpsLimit);
+    }
+
+    private static void renderClientFrame() {
+        // Minecraft owns the window context between its own pause() and resume().
+        if (pause && !finishedLoading) return;
+        // An early finish during a game pause already holds the lock and context.
+        if (!pause) SplashProgress.pause();
+        try {
+            setupSplashGL();
+            presentClientFrame();
+        } finally {
+            SplashProgress.resume();
+        }
+    }
+
+    private static void presentClientFrame() {
+        try {
+            drawFrame();
+            // Cleanroom's FMLClientHandler.processWindowMessages skips Linux.
+            Display.update(LWJGLUtil.getPlatform() == LWJGLUtil.PLATFORM_LINUX);
+            GL11.glFlush();
+            if (finishedLoading) {
+                finishRendering();
+                resizeGame();
+            }
+        } finally {
+            restoreGameGL();
+        }
+    }
+
+    private static void drawFrame() {
+        if (CustomLoadingScreen.darkMode) {
+            GL11.glClearColor(0, 0, 0, 1);
+        } else {
+            GL11.glClearColor(1, 1, 1, 1);
+        }
+        GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
+
+        // matrix setup -- similar as SplashProgress
+        int w = Display.getWidth();
+        int h = Display.getHeight();
+        GL11.glViewport(0, 0, w, h);
+        GL11.glMatrixMode(GL11.GL_PROJECTION);
+        GL11.glLoadIdentity();
+        GL11.glOrtho(-w / 2, w / 2, h / 2, -h / 2, -1, 1);
+        GL11.glMatrixMode(GL11.GL_MODELVIEW);
+        GL11.glLoadIdentity();
+
+        diff = System.currentTimeMillis() - start;
+        if (diff < 2500 || !reachedConstruct) {
+            renderMojangFrame();
+        } else if (!finishedLoading) {
+            int splashAnimationStage = getSplashAnimationStage();
+            if (splashAnimationStage >= 3) {
+                renderFrame();
+            } else {
+                invokeSplashAnimationRun();
+            }
+        } else {
+            renderTransitionFrame();
+        }
+    }
+
+    private static void finishRendering() {
         LongTermProgressTracker.save(SingleProgressBarTracker.getProgressSections());
         if (enableCustom) {
             ClsManager.finish();
         }
-        clearGL();
-        invokeSplashAnimationFinish();
     }
 
     private static void renderMojangFrame() {
@@ -366,12 +316,11 @@ public class MainSplashRenderer {
         return bytes / 1024L / 1024L;
     }
 
-    private static boolean renderTransitionFrame() {
+    private static void renderTransitionFrame() {
         if (enableCustom) {
-            return ClsManager.renderTransitionFrame();
+            ClsManager.renderTransitionFrame();
         } else {
             renderFrame();
-            return true;
         }
     }
 
@@ -398,14 +347,7 @@ public class MainSplashRenderer {
         return s + "]";
     }
 
-    private static void setGL() {
-        lock.lock();
-        try {
-            Display.getDrawable().makeCurrent();
-        } catch (LWJGLException e) {
-            e.printStackTrace();
-            throw new RuntimeException(e);
-        }
+    private static void setupSplashGL() {
         GL11.glClearColor(1, 1, 1, 1);
         GL11.glDisable(GL11.GL_LIGHTING);
         GL11.glDisable(GL11.GL_DEPTH_TEST);
@@ -413,24 +355,19 @@ public class MainSplashRenderer {
         GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
     }
 
-    private static void clearGL() {
+    private static void resizeGame() {
         Minecraft mc = Minecraft.getMinecraft();
         mc.displayWidth = Display.getWidth();
         mc.displayHeight = Display.getHeight();
         mc.resize(mc.displayWidth, mc.displayHeight);
+    }
+
+    private static void restoreGameGL() {
         GL11.glClearColor(1, 1, 1, 1);
         GL11.glEnable(GL11.GL_DEPTH_TEST);
         GL11.glDepthFunc(GL11.GL_LEQUAL);
         GL11.glEnable(GL11.GL_ALPHA_TEST);
         GL11.glAlphaFunc(GL11.GL_GREATER, .1f);
-        try {
-            Display.getDrawable().releaseContext();
-        } catch (LWJGLException e) {
-            e.printStackTrace();
-            throw new RuntimeException(e);
-        } finally {
-            lock.unlock();
-        }
     }
 
     // All references to this class are replaced with SplashProgress.Texture by ASM

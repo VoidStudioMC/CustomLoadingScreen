@@ -33,6 +33,7 @@ public class ClsTransformer implements IClassTransformer, Opcodes {
     private static final String OWNER_ASM_CALLBACKS;
 
     private static final String MC_FONT_RENDERER = "net.minecraft.client.gui.FontRenderer";
+    private static final String CLIENT_SPLASH = "alexiil/mc/mod/load/render/ClientThreadSplash";
 
     private static String fontRendererUnderlineName = "ClsWentWrong_Underline";
     private static String fontRendererStrikethroughName = "ClsWentWrong_Strikethrough";
@@ -44,6 +45,9 @@ public class ClsTransformer implements IClassTransformer, Opcodes {
 
     @Override
     public byte[] transform(String name, String transformedName, byte[] basicClass) {
+        if (name.equals("net.minecraftforge.fml.client.FMLClientHandler")) {
+            return hookWindowMessages(basicClass);
+        }
         if (name.equals("net.minecraftforge.fml.client.SplashProgress")) {
             return transformSplashProgress(basicClass);
         }
@@ -65,6 +69,18 @@ public class ClsTransformer implements IClassTransformer, Opcodes {
         return basicClass;
     }
 
+    private static byte[] hookWindowMessages(byte[] before) {
+        ClassNode node = new ClassNode();
+        new ClassReader(before).accept(node, 0);
+        MethodNode process = getMethod(node, "processWindowMessages");
+        if (process == null || !process.desc.equals("()V")) return before;
+        // ProgressManager calls this on push, step and pop. Run before Forge takes its display mutex.
+        process.instructions.insert(new MethodInsnNode(INVOKESTATIC, CLIENT_SPLASH, "tick", "()V", false));
+        ClassWriter writer = new ClassWriter(0);
+        node.accept(writer);
+        return writer.toByteArray();
+    }
+
     private static byte[] transformSplashProgress(byte[] before) {
         ClassNode classNode = new ClassNode();
         ClassReader reader = new ClassReader(before);
@@ -77,7 +93,18 @@ public class ClsTransformer implements IClassTransformer, Opcodes {
         }
 
         for (MethodNode m : classNode.methods) {
-            if (m.name.equals("finish")) {
+            if (m.name.equals("start")) {
+                for (AbstractInsnNode insn : m.instructions.toArray()) {
+                    if (!(insn instanceof MethodInsnNode)) continue;
+                    MethodInsnNode call = (MethodInsnNode) insn;
+                    if (call.owner.equals("java/lang/Thread") && call.name.equals("start") && call.desc.equals("()V")) {
+                        m.instructions.set(call, new MethodInsnNode(INVOKESTATIC, CLIENT_SPLASH, "start",
+                            "(Ljava/lang/Thread;)V", false));
+                        LOG.info("Using client-thread splash rendering for Cleanroom SDL");
+                        break;
+                    }
+                }
+            } else if (m.name.equals("finish")) {
                 InsnList list = new InsnList();
 
                 String owner = OWNER_MAIN_SPLASH_RENDERER;
@@ -104,7 +131,7 @@ public class ClsTransformer implements IClassTransformer, Opcodes {
             } else if (m.name.equals("pause")) {
                 InsnList list = new InsnList();
 
-                list.add(new LdcInsnNode(Integer.valueOf(1)));
+                list.add(new LdcInsnNode(1));
 
                 String owner = OWNER_MAIN_SPLASH_RENDERER;
                 String name = "pause";
